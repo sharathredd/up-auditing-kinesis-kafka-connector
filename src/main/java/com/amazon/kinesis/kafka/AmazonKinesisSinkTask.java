@@ -3,12 +3,14 @@ package com.amazon.kinesis.kafka;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.nio.ByteBuffer;
 
 import com.amazonaws.util.StringUtils;
 import com.google.common.util.concurrent.MoreExecutors;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.connect.errors.DataException;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTask;
 import org.apache.kafka.connect.sink.SinkTaskContext;
@@ -75,16 +77,18 @@ public class AmazonKinesisSinkTask extends SinkTask {
 
 	private KinesisProducer kinesisProducer;
 
+	private ConnectException putException;
+
 	final FutureCallback<UserRecordResult> callback = new FutureCallback<UserRecordResult>() {
 		@Override
 		public void onFailure(Throwable t) {
 			if (t instanceof UserRecordFailedException) {
 				Attempt last = Iterables.getLast(((UserRecordFailedException) t).getResult().getAttempts());
-				throw new DataException("Kinesis Producer was not able to publish data - " + last.getErrorCode() + "-"
+				putException =  new RetriableException("Kinesis Producer was not able to publish data - " + last.getErrorCode() + "-"
 						+ last.getErrorMessage());
-
+				return;
 			}
-			throw new DataException("Exception during Kinesis put", t);
+			putException = new RetriableException("Exception during Kinesis put", t);
 		}
 
 		@Override
@@ -105,7 +109,8 @@ public class AmazonKinesisSinkTask extends SinkTask {
 
 	@Override
 	public void flush(Map<TopicPartition, OffsetAndMetadata> arg0) {
-		// TODO Auto-generated method stub
+		checkForEarlierPutException();
+
 		if (singleKinesisProducerPerPartition) {
 			producerMap.values().forEach(producer -> {
 				if (flushSync)
@@ -123,6 +128,7 @@ public class AmazonKinesisSinkTask extends SinkTask {
 
 	@Override
 	public void put(Collection<SinkRecord> sinkRecords) {
+		checkForEarlierPutException();
 
 		// If KinesisProducers cannot write to Kinesis Streams (because of
 		// connectivity issues, access issues
@@ -133,22 +139,30 @@ public class AmazonKinesisSinkTask extends SinkTask {
 
 		String partitionKey;
 		for (SinkRecord sinkRecord : sinkRecords) {
+			// Sending only Call group events to Kinesis CallGroupKitUpdated CallQueueKitUpdated
+			if (sinkRecord.value() instanceof HashMap) {
+				Object eventType = ((HashMap) sinkRecord.value()).get("eventType");
+				if (eventType != null && eventType.equals("CallQueueKitUpdated")) {
+					System.out.println( "===== Call Queue kafka event: " + sinkRecord.value());
+					ListenableFuture<UserRecordResult> f;
+					// Kinesis does not allow empty partition key
+					if (sinkRecord.key() != null && !sinkRecord.key().toString().trim().equals("")) {
+						partitionKey = sinkRecord.key().toString().trim();
+					} else {
+						partitionKey = Integer.toString(sinkRecord.kafkaPartition());
+					}
 
-			ListenableFuture<UserRecordResult> f;
-			// Kinesis does not allow empty partition key
-			if (sinkRecord.key() != null && !sinkRecord.key().toString().trim().equals("")) {
-				partitionKey = sinkRecord.key().toString().trim();
-			} else {
-				partitionKey = Integer.toString(sinkRecord.kafkaPartition());
+					if (singleKinesisProducerPerPartition) {
+						f = addUserRecord(producerMap.get(sinkRecord.kafkaPartition() + "@" + sinkRecord.topic()), streamName,
+							partitionKey, usePartitionAsHashKey, sinkRecord);
+					} else {
+						f = addUserRecord(kinesisProducer, streamName, partitionKey, usePartitionAsHashKey, sinkRecord);
+					}
+
+					Futures.addCallback(f, callback, MoreExecutors.directExecutor());
+				}
 			}
-
-			if (singleKinesisProducerPerPartition)
-				f = addUserRecord(producerMap.get(sinkRecord.kafkaPartition() + "@" + sinkRecord.topic()), streamName,
-						partitionKey, usePartitionAsHashKey, sinkRecord);
-			else
-				f = addUserRecord(kinesisProducer, streamName, partitionKey, usePartitionAsHashKey, sinkRecord);
-
-			Futures.addCallback(f, callback, MoreExecutors.directExecutor());
+			
 
 		}
 	}
@@ -221,6 +235,18 @@ public class AmazonKinesisSinkTask extends SinkTask {
 		}
 	}
 
+	/**
+	 * Examine whether an exception was reported from an earlier call to <code>put</code>.
+	 * If so, then clear the exception and surface it up to Kafka Connect.
+	 */
+	private void checkForEarlierPutException() {
+		if (putException != null) {
+			final ConnectException e = putException;
+			putException = null;
+			throw e;
+		}
+	}
+
 	private ListenableFuture<UserRecordResult> addUserRecord(KinesisProducer kp, String streamName, String partitionKey,
 			boolean usePartitionAsHashKey, SinkRecord sinkRecord) {
 
@@ -231,8 +257,14 @@ public class AmazonKinesisSinkTask extends SinkTask {
 			return kp.addUserRecord(streamName, partitionKey, Integer.toString(sinkRecord.kafkaPartition()),
 					DataUtility.parseValue(sinkRecord.valueSchema(), sinkRecord.value()));
 		else
+			// System.out.println( "===== partitionKey = " + partitionKey);
+			// System.out.println( "===== sinkRecord.valueSchema() = " + sinkRecord.valueSchema());
+			// System.out.println( "===== sinkRecord.value() = " + sinkRecord.value());
+			// System.out.println( "===== kp = "+ kp);
+			// System.out.println( "===== streamName = " + streamName);
 			return kp.addUserRecord(streamName, partitionKey,
-					DataUtility.parseValue(sinkRecord.valueSchema(), sinkRecord.value()));
+					DataUtility.parseValue(sinkRecord.valueSchema(), sinkRecord.value())
+        );
 
 	}
 
@@ -288,9 +320,12 @@ public class AmazonKinesisSinkTask extends SinkTask {
 		if (!singleKinesisProducerPerPartition)
 			kinesisProducer = getKinesisProducer();
 
+		putException = null;
+
 	}
 
 	public void open(Collection<TopicPartition> partitions) {
+    	// System.out.println( "=====  partitions = "+  partitions);
 		if (singleKinesisProducerPerPartition) {
 			for (TopicPartition topicPartition : partitions) {
 				producerMap.put(topicPartition.partition() + "@" + topicPartition.topic(), getKinesisProducer());

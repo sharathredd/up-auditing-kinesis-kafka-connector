@@ -1,11 +1,18 @@
 package com.amazon.kinesis.kafka;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.JsonProcessingException;
+
 import java.io.UnsupportedEncodingException;
+// import java.io.ByteArrayOutputStream;
+// import java.io.ObjectOutputStream;
+// import java.io.IOException;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.HashMap;
 
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Schema.Type;
@@ -31,8 +38,12 @@ public class DataUtility {
 		if (value == null) {
 			return null;
 		}
-		
-		Schema.Type t = schema.type();
+
+    	// System.out.println("===== value type = " + value.getClass());
+		// if (schema != null) {
+		// 	System.out.println("===== schema type = " + schema.type());
+		// }
+		Schema.Type t = schema != null ? schema.type() : Type.MAP;
 		switch (t) {
 		case INT8:
 			ByteBuffer byteBuffer = ByteBuffer.allocate(1);
@@ -94,7 +105,38 @@ public class DataUtility {
 				return (ByteBuffer) value;
 		case MAP:
 			// TO BE IMPLEMENTED
-			return ByteBuffer.wrap(null);
+			// return ByteBuffer.wrap(null);
+    		// System.out.println( "===== value = "+ value);
+			if (value instanceof HashMap) {
+				// try {
+				//   ByteArrayOutputStream bytesOut = new ByteArrayOutputStream();
+				//   ObjectOutputStream out = new ObjectOutputStream(bytesOut);
+				//   out.writeObject(value);
+				//   out.flush();
+				//   byte[] bytes = bytesOut.toByteArray();
+				//   bytesOut.close();
+				//   out.close();
+				//   System.out.println( "===== bytes = "+ bytes);
+
+				//   return ByteBuffer.wrap(bytes);
+				// } catch (IOException e) {
+				//   System.out.println("I/O error:" + e.getLocalizedMessage());
+				// } catch (Exception e) {
+				//   System.out.println("Unepxected error:" + e.getLocalizedMessage());
+				//   throw e;
+				// }
+				try {
+                    String json =  new ObjectMapper().writeValueAsString(value);
+					return ByteBuffer.wrap(json.getBytes("UTF-8"));
+                } catch (JsonProcessingException e) {
+                    System.out.println("JSON couldn't be processed" + e.getLocalizedMessage());
+                } catch (UnsupportedEncodingException e) {
+					System.out.println("Message cannot be translated:" + e.getLocalizedMessage());
+				} catch (Exception e) {
+					System.out.println("Unepxected error:" + e.getLocalizedMessage());
+					throw e;
+				}
+      		}
 		case STRUCT:
 
 			List<ByteBuffer> fieldList = new LinkedList<ByteBuffer>();
