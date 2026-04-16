@@ -139,7 +139,7 @@ public class AmazonKinesisSinkTask extends SinkTask {
 
 		String partitionKey;
 		for (SinkRecord sinkRecord : sinkRecords) {
-			// Sending only Call group events to Kinesis CallGroupKitUpdated CallQueueKitUpdated
+			// Sending only either CallQueueKitUpdated or CallGroupKitUpdated events to Kinesis
 			if (sinkRecord.value() instanceof HashMap) {
 				Object eventType = ((HashMap) sinkRecord.value()).get("eventType");
 				if (eventType != null && eventType.equals("CallQueueKitUpdated")) {
